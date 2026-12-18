@@ -194,7 +194,7 @@ export function PacingForm({
 
         {current && (
           <p className="text-sm text-zinc-600">
-            ສົ່ງ 100 ຂໍ້ຄວາມ ໃຊ້ເວລາປະມານ <b className="text-zinc-900">{duration(estimateMinutes(100, current))}</b>.
+            ສົ່ງ {current.dailyLimit} ຂໍ້ຄວາມ ໃຊ້ເວລາປະມານ <b className="text-zinc-900">{duration(estimateMinutes(current.dailyLimit, current))}</b>.
           </p>
         )}
 

@@ -35,6 +35,24 @@ Preview without applying: `pnpm db:push --dry-run`.
 Start OpenWA (`~/openwa/OpenWA`, docker container `openwa-api`). Each branch
 links its own WhatsApp number by scanning the QR on the **WhatsApp** page.
 
+OpenWA must be **0.33.0 or newer**: older versions cannot read WhatsApp Web's
+`/login/` page and fail with `Cannot read properties of null (reading 'Socket')`
+instead of showing a QR. The version is pinned in
+`~/openwa/OpenWA/docker-compose.override.yml`. To upgrade, read the release
+notes, run `ops/openwa-backup.sh`, change the tag there, check out the same tag
+in `~/openwa/OpenWA`, then `docker compose pull && docker compose up -d`.
+
+### Watchdog and backup
+
+```bash
+cp ops/openwa-*.service ops/openwa-*.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now openwa-watch.timer openwa-backup.timer
+journalctl -u openwa-watch -u openwa-backup   # what they did
+```
+
+Backups are in `/root/backups/openwa/daily` (last 3).
+
 ## 4. Run it
 
 ```bash

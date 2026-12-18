@@ -1,5 +1,7 @@
 import "server-only";
 
+import type { WaRestriction } from "@/lib/wa-problem";
+
 /**
  * Minimal client for the OpenWA gateway (~/openwa/OpenWA, docker
  * `openwa-api` on 127.0.0.1:2785).
@@ -25,6 +27,10 @@ export type WaSession = {
   phone: string | null;
   pushName: string | null;
   lastError?: string | null;
+  /** A limit WhatsApp itself put on the account. */
+  restriction?: WaRestriction | null;
+  /** Whether an engine is running; `start` is refused while one is, whatever `status` says. */
+  engineLoaded?: boolean;
 };
 
 export type WaMessageStatus = "pending" | "sent" | "delivered" | "read" | "failed";
@@ -33,6 +39,8 @@ export class OpenWAError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** OpenWA's own error code, e.g. IDEMPOTENCY_OUTCOME_UNKNOWN. */
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -77,7 +85,8 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
       (body && typeof body === "object" && "message" in body
         ? [body.message].flat().join(", ")
         : text) || res.statusText;
-    throw new OpenWAError(String(message), res.status);
+    const code = body && typeof body === "object" && "code" in body ? String(body.code) : undefined;
+    throw new OpenWAError(String(message), res.status, code);
   }
   return body as T;
 }
@@ -95,7 +104,8 @@ const enc = encodeURIComponent;
 export const openwa = {
   listSessions: () => call<WaSession[]>("/api/sessions"),
 
-  getSession: (id: string) => call<WaSession>(`/api/sessions/${enc(id)}`),
+  getSession: (id: string, signal?: AbortSignal) =>
+    call<WaSession>(`/api/sessions/${enc(id)}`, { signal }),
 
   createSession: (name: string) =>
     call<WaSession>("/api/sessions", {
@@ -103,8 +113,9 @@ export const openwa = {
       body: JSON.stringify({ name }),
     }),
 
+  /** Answers only once the engine is up, which can take a minute on a small server. */
   startSession: (id: string) =>
-    call<unknown>(`/api/sessions/${enc(id)}/start`, { method: "POST" }),
+    call<unknown>(`/api/sessions/${enc(id)}/start`, { method: "POST", signal: AbortSignal.timeout(75_000) }),
 
   stopSession: (id: string) =>
     call<unknown>(`/api/sessions/${enc(id)}/stop`, { method: "POST" }),
@@ -120,10 +131,11 @@ export const openwa = {
       `/api/sessions/${enc(id)}/contacts/check/${enc(msisdn)}`,
     ),
 
-  sendText: (id: string, chatId: string, text: string) =>
+  /** `key` makes a retry safe: OpenWA sends at most once per key for 24 hours. */
+  sendText: (id: string, chatId: string, text: string, key: string) =>
     call<{ messageId: string; timestamp: number }>(
       `/api/sessions/${enc(id)}/messages/send-text`,
-      { method: "POST", body: JSON.stringify({ chatId, text }) },
+      { method: "POST", headers: { "Idempotency-Key": key }, body: JSON.stringify({ chatId, text }) },
     ),
 
   /** The gateway's stored copy of one sent message, for its delivery status. */

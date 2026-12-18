@@ -1,0 +1,7 @@
+[Unit]
+Description=Check the OpenWA gateway
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /root/openwa/openwa-hal-demo/ops/openwa-watch.py

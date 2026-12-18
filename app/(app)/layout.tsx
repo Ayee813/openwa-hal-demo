@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import { Sidebar } from "@/components/sidebar";
 import { requireBranch } from "@/lib/session";
+import { liveWaStatus } from "@/lib/wa-session";
 
 export default function AppLayout({ children }: LayoutProps<"/">) {
   return (
@@ -21,7 +22,7 @@ async function AppSidebar() {
     <Sidebar
       branchName={branch.name || session.branchName}
       userName={session.name}
-      waStatus={branch.wa_session_id ? branch.wa_status : "not_connected"}
+      waStatus={await liveWaStatus(branch)}
       demo={session.demo ?? false}
     />
   );

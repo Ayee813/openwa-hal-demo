@@ -26,6 +26,7 @@ import type { Branch, MessageStatus } from "@/lib/types";
  * `queueBills` writes one `message_logs` row per bill (status `queued`) and
  * returns at once; the sending runs after the response, paced by lib/pacing.ts
  * (the branch's own gaps, rests and hourly limit), so the branch number is not flagged for spam.
+ * The queue itself is in memory: `resumeQueued` picks the rows up again after a restart.
  *
  * Bills always come from the HAL API on the server (never from the browser),
  * and every query is scoped to the session's branch id. The secret-key client
@@ -214,7 +215,7 @@ export async function queueBills(
 
   const jobs = inserted.filter((l) => l.status === "queued" && l.chat_id);
   result.queued = jobs.length;
-  after(() => deliver(db, sessionId, jobs, branch.wa_phone, pacing));
+  after(() => deliver(db, sessionId, jobs, branch, pacing));
   return result;
 }
 
@@ -247,44 +248,75 @@ async function sessionWorks(sessionId: string, ownPhone: string | null): Promise
   }
 }
 
-/**
- * Stops and starts the session, which relaunches its browser with the saved
- * login (no new QR), and waits up to ~90 s for it to be ready again.
- */
-export async function restartSession(sessionId: string): Promise<boolean> {
-  await openwa.stopSession(sessionId).catch(() => undefined);
-  await openwa.startSession(sessionId).catch(() => undefined);
+/** Waits up to ~90 s for the session to be ready; false as soon as it needs a person (a QR, say). */
+async function waitReady(sessionId: string): Promise<boolean> {
   for (let i = 0; i < 30; i++) {
-    await sleep(3000);
     const s = await openwa.getSession(sessionId).catch(() => null);
     if (s?.status === "ready") {
-      await sleep(3000); // WhatsApp Web finishes connecting just after "ready"
+      if (i > 0) await sleep(3000); // WhatsApp Web finishes connecting just after "ready"
       return true;
     }
-    if (s && ["qr_ready", "failed", "action_required", "disconnected"].includes(s.status)) return false;
+    if (s && ["qr_ready", "failed", "action_required"].includes(s.status)) return false;
+    await sleep(3000);
   }
   return false;
 }
 
-/** Where each WhatsApp number is in its pacing; lives as long as the server process. */
-type Pace = { sentAt: number[]; inBatch: number; lastAt: number; queue: Promise<void> };
-const paces = new Map<string, Pace>();
+/**
+ * Stops and starts the session, which relaunches its browser with the saved
+ * login (no new QR), and waits for it to be ready again.
+ */
+export async function restartSession(sessionId: string): Promise<boolean> {
+  await openwa.stopSession(sessionId).catch(() => undefined);
+  await openwa.startSession(sessionId).catch(() => undefined);
+  return waitReady(sessionId);
+}
+
+/**
+ * Where each WhatsApp number is in its pacing; lives as long as the server
+ * process. On globalThis because Next bundles instrumentation.ts (resumeQueued)
+ * apart from the server actions, and both must share one queue per number.
+ */
+type Pace = { sentAt: number[]; inBatch: number; lastAt: number; queue: Promise<void>; loaded: boolean };
+const store = globalThis as typeof globalThis & { halPaces?: Map<string, Pace> };
+const paces = (store.halPaces ??= new Map());
 
 function paceFor(sessionId: string): Pace {
   let p = paces.get(sessionId);
-  if (!p) paces.set(sessionId, (p = { sentAt: [], inBatch: 0, lastAt: 0, queue: Promise.resolve() }));
+  if (!p) {
+    p = { sentAt: [], inBatch: 0, lastAt: 0, queue: Promise.resolve(), loaded: false };
+    paces.set(sessionId, p);
+  }
   return p;
 }
+
+/** After a restart, counts what the branch sent in the last hour, so the hourly limit still holds. */
+async function loadPace(db: Db, branchId: number, pace: Pace) {
+  if (pace.loaded) return;
+  pace.loaded = true;
+  const { data } = await db
+    .from("message_logs")
+    .select("updated_at")
+    .eq("branch_id", branchId)
+    .in("status", ["sent", "delivered", "read"])
+    .gte("updated_at", new Date(Date.now() - 3_600_000).toISOString());
+  pace.sentAt.push(...(data ?? []).map((r) => Date.parse(r.updated_at)));
+}
+
+type Sender = Pick<Branch, "id" | "wa_phone">;
 
 /**
  * Queues a batch behind any batch already sending from the same number, so two
  * clicks never send in parallel: the gaps and the hourly limit hold across batches.
  */
-function deliver(db: Db, sessionId: string, jobs: Job[], ownPhone: string | null, cfg: PacingConfig): Promise<void> {
+function deliver(db: Db, sessionId: string, jobs: Job[], sender: Sender, cfg: PacingConfig): Promise<void> {
   const pace = paceFor(sessionId);
-  const run = pace.queue.then(() => deliverNow(db, sessionId, jobs, ownPhone, pace, cfg));
-  pace.queue = run.catch(() => undefined);
-  return run;
+  const run = pace.queue.then(async () => {
+    await loadPace(db, sender.id, pace);
+    await deliverNow(db, sessionId, jobs, sender.wa_phone, pace, cfg);
+  });
+  pace.queue = run.catch((e: unknown) => console.error("[notify] batch stopped", e));
+  return pace.queue;
 }
 
 /** Waits before the next message: the usual gap, a rest after a full batch, and the hourly limit. */
@@ -300,6 +332,11 @@ async function pause(pace: Pace, cfg: PacingConfig) {
   if (wait > 0) await sleep(wait);
 }
 
+/** The send may have reached WhatsApp although it failed, so it must not simply be sent again. */
+class MaybeSentError extends Error {}
+
+const MAYBE_SENT = "ບໍ່ແນ່ໃຈວ່າສົ່ງອອກແລ້ວ ຫຼື ບໍ່. ກວດໃນ WhatsApp ຂອງສາຂາກ່ອນສົ່ງຄືນ";
+
 async function deliverNow(
   db: Db,
   sessionId: string,
@@ -311,6 +348,7 @@ async function deliverNow(
   let restarted = false;
   let failsInARow = 0;
   let cooledDown = false;
+  const retried = new Set<number>();
 
   // Repair a session that only looks ready before sending anything.
   if (!(await sessionWorks(sessionId, ownPhone).catch(() => true))) {
@@ -329,22 +367,40 @@ async function deliverNow(
       ({ status, patch } = await sendOne(sessionId, job));
       failsInARow = 0;
     } catch (e) {
-      // The first time the gateway breaks mid-batch, restart it and retry this bill once.
-      if (gatewayDown(e) && !restarted) {
+      const maybeSent = e instanceof MaybeSentError;
+      const cause = maybeSent ? e.cause : e;
+
+      // OpenWA's own daily cap: nothing more goes out today.
+      if (cause instanceof OpenWAError && cause.status === 429) return giveBack(db, jobs, i);
+
+      // Is the number still linked? WhatsApp can unlink it in the middle of a
+      // batch; going on would only turn every remaining bill into a failure.
+      let usable: boolean;
+      if (gatewayDown(cause) && !restarted) {
         restarted = true;
-        if (await restartSession(sessionId)) {
-          i--;
-          continue;
-        }
-        return giveBack(db, jobs, i);
+        usable = await restartSession(sessionId);
+      } else {
+        usable = await waitReady(sessionId);
       }
+      if (!usable) {
+        if (maybeSent) await setStatus(db, job.id, "failed", { error: MAYBE_SENT });
+        return giveBack(db, jobs, maybeSent ? i + 1 : i);
+      }
+
+      // Once more with the same key, which OpenWA never sends twice.
+      if (!retried.has(job.id)) {
+        retried.add(job.id);
+        i--;
+        continue;
+      }
+
       status = "failed";
-      patch = { error: e instanceof Error ? e.message.slice(0, 500) : String(e) };
+      patch = { error: maybeSent ? MAYBE_SENT : e instanceof Error ? e.message.slice(0, 500) : String(e) };
       if (++failsInARow >= MAX_FAILS_IN_A_ROW) {
         await setStatus(db, job.id, status, patch);
         // A broken gateway won't mend by waiting. Anything else (WhatsApp
         // refusing us) gets one long rest, then the rest of the batch is given back.
-        if (gatewayDown(e) || cooledDown) return giveBack(db, jobs, i + 1);
+        if (gatewayDown(cause) || cooledDown) return giveBack(db, jobs, i + 1);
         cooledDown = true;
         failsInARow = 0;
         await sleep(COOL_DOWN_MS);
@@ -370,8 +426,55 @@ async function sendOne(
   const check = await openwa.checkNumber(sessionId, msisdn);
   if (!check.exists) return { status: "no_whatsapp", patch: { error: "ເບີນີ້ບໍ່ມີ WhatsApp" } };
   const chatId = check.whatsappId ?? job.chat_id!;
-  const sent = await openwa.sendText(sessionId, chatId, job.body);
-  return { status: "sent", patch: { chat_id: chatId, wa_message_id: sent.messageId, error: null } };
+  try {
+    const sent = await openwa.sendText(sessionId, chatId, job.body, `hal-bill-${job.id}`);
+    return { status: "sent", patch: { chat_id: chatId, wa_message_id: sent.messageId, error: null } };
+  } catch (e) {
+    const unknown = e instanceof OpenWAError && e.code?.startsWith("IDEMPOTENCY_");
+    if (unknown || gatewayDown(e)) throw new MaybeSentError((e as Error).message, { cause: e });
+    throw e;
+  }
+}
+
+/** Queued rows older than this are given back instead: the bills may have been picked up by now. */
+const RESUME_MAX_AGE_MS = 12 * 3_600_000;
+
+/**
+ * Run once when the server starts: sends what the previous process had queued
+ * but not sent (a deploy or crash in the middle of a batch). Without it those
+ * bills would show "sending" for ever. A bill that did go out just before the
+ * stop is not sent twice: its key is the same.
+ */
+export async function resumeQueued() {
+  const startedAt = Date.now();
+  const db = createAdminClient();
+  const { data: rows, error } = await db
+    .from("message_logs")
+    .select("id, branch_id, chat_id, body, created_at")
+    .eq("status", "queued")
+    .lt("created_at", new Date(startedAt).toISOString())
+    .order("id", { ascending: true })
+    .limit(1000);
+  if (error) throw new Error(error.message);
+  if (!rows.length) return;
+
+  const tooOld = rows.filter((r) => !r.chat_id || startedAt - Date.parse(r.created_at) > RESUME_MAX_AGE_MS);
+  await giveBack(db, tooOld, 0);
+
+  const byBranch = new Map<number, typeof rows>();
+  for (const r of rows) {
+    if (tooOld.includes(r)) continue;
+    byBranch.set(r.branch_id, [...(byBranch.get(r.branch_id) ?? []), r]);
+  }
+  await Promise.all(
+    [...byBranch].map(async ([branchId, jobs]) => {
+      const { data: branch } = await db.from("branches").select("*").eq("id", branchId).maybeSingle();
+      // The gateway may be starting too, after a reboot.
+      if (!branch?.wa_session_id || !(await waitReady(branch.wa_session_id))) return giveBack(db, jobs, 0);
+      console.log(`[notify] resuming ${jobs.length} queued messages of branch ${branchId}`);
+      await deliver(db, branch.wa_session_id, jobs, branch, resolvePacing(branch.pacing, branch.daily_limit));
+    }),
+  );
 }
 
 function setStatus(
@@ -390,7 +493,7 @@ function setStatus(
  * The gateway can't send: drop the queued rows from `from` on, so those bills
  * go back to "not sent" instead of piling up as failures.
  */
-async function giveBack(db: Db, jobs: Job[], from: number) {
+async function giveBack(db: Db, jobs: Pick<Job, "id">[], from: number) {
   const ids = jobs.slice(from).map((j) => j.id);
   if (ids.length) await db.from("message_logs").delete().in("id", ids).eq("status", "queued");
 }

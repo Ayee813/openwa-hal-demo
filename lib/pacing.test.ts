@@ -35,13 +35,13 @@ test("batch rest stays within the configured minutes", () => {
 test("a new number ramps up, then the branch limit applies", () => {
   assert.equal(dailyCap(std, 0), 20);
   assert.equal(dailyCap(std, 1), 40);
-  assert.equal(dailyCap(std, 2), 80);
-  assert.equal(dailyCap(std, 3), 100);
-  assert.equal(dailyCap(std, 30), 100);
+  assert.equal(dailyCap({ ...std, dailyLimit: 100 }, 2), 80);
+  assert.equal(dailyCap(std, 3), 40);
+  assert.equal(dailyCap(std, 30), 40);
   // A branch limit lower than the ramp always wins.
   assert.equal(dailyCap({ ...std, dailyLimit: 30 }, 2), 30);
   // With the ramp-up switched off the limit applies from day one.
-  assert.equal(dailyCap({ ...std, rampUp: false }, 0), 100);
+  assert.equal(dailyCap({ ...std, rampUp: false }, 0), 40);
 });
 
 test("days active counts calendar days from the first message", () => {
@@ -113,15 +113,15 @@ test("parsePacing needs max not below min", () => {
 });
 
 test("resolvePacing falls back to standard for missing or broken data", () => {
-  assert.deepEqual(resolvePacing(null, 100), std);
-  assert.deepEqual(resolvePacing("nonsense", 100), std);
-  assert.deepEqual(resolvePacing({ delayMin: 1 }, 100), std); // out of bounds: ignored
+  assert.deepEqual(resolvePacing(null, 40), std);
+  assert.deepEqual(resolvePacing("nonsense", 40), std);
+  assert.deepEqual(resolvePacing({ delayMin: 1 }, 40), std); // out of bounds: ignored
   // The branch's daily_limit column always wins for the daily cap.
   assert.equal(resolvePacing(null, 60).dailyLimit, 60);
   // Old rows with the old 200 default are still inside the bounds.
   assert.equal(resolvePacing(null, 200).dailyLimit, 200);
   // A saved pace is used, and a partial one is topped up with the standard values.
-  const saved = resolvePacing(storedPacing(PRESETS.safe), 60);
+  const saved = resolvePacing(storedPacing(PRESETS.safe), 30);
   assert.deepEqual(saved, PRESETS.safe);
   assert.equal(resolvePacing({ delayMin: 15, delayMax: 30 }, 100).batchSize, std.batchSize);
 });

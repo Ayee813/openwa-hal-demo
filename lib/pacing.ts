@@ -24,10 +24,14 @@ export type PacingConfig = {
 
 export type PresetKey = "safe" | "standard" | "fast";
 
+/**
+ * The daily limits are low on purpose: in November and December 2026 WhatsApp
+ * unlinked branch numbers again and again after about 55 to 75 messages in a day.
+ */
 export const PRESETS: Record<PresetKey, PacingConfig> = {
-  safe: { delayMin: 20, delayMax: 60, batchSize: 15, restMin: 3, restMax: 8, hourlyLimit: 30, dailyLimit: 60, rampUp: true },
-  standard: { delayMin: 10, delayMax: 40, batchSize: 20, restMin: 2, restMax: 5, hourlyLimit: 40, dailyLimit: 100, rampUp: true },
-  fast: { delayMin: 6, delayMax: 20, batchSize: 30, restMin: 1, restMax: 3, hourlyLimit: 80, dailyLimit: 200, rampUp: true },
+  safe: { delayMin: 20, delayMax: 60, batchSize: 15, restMin: 3, restMax: 8, hourlyLimit: 30, dailyLimit: 30, rampUp: true },
+  standard: { delayMin: 10, delayMax: 40, batchSize: 20, restMin: 2, restMax: 5, hourlyLimit: 40, dailyLimit: 40, rampUp: true },
+  fast: { delayMin: 6, delayMax: 20, batchSize: 30, restMin: 1, restMax: 3, hourlyLimit: 80, dailyLimit: 80, rampUp: true },
 };
 
 export const DEFAULT_PACING = PRESETS.standard;

@@ -8,6 +8,7 @@ import { resolvePacing } from "@/lib/pacing";
 import { requireBranch } from "@/lib/session";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { arrivalTemplate } from "@/lib/template";
+import { liveWaStatus } from "@/lib/wa-session";
 import { PacingForm } from "./pacing-form";
 import { SettingsForm } from "./settings-form";
 import { TemplateEditor } from "./template-editor";
@@ -25,7 +26,11 @@ export default function SettingsPage() {
 async function Settings() {
   const { branch } = await requireBranch();
   const db = createAdminClient();
-  const [template, usage] = await Promise.all([arrivalTemplate(branch, db), usageToday(branch.id, db)]);
+  const [template, usage, waStatus] = await Promise.all([
+    arrivalTemplate(branch, db),
+    usageToday(branch.id, db),
+    liveWaStatus(branch),
+  ]);
 
   return (
     <>
@@ -47,7 +52,7 @@ async function Settings() {
           </span>
         </span>
         <span className="flex items-center gap-3">
-          <WaBadge status={branch.wa_session_id ? branch.wa_status : "not_connected"} />
+          <WaBadge status={waStatus} />
           <span className="text-hal">ໄປໜ້າ WhatsApp →</span>
         </span>
       </Link>

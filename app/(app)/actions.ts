@@ -12,6 +12,8 @@ import { parsePacing, storedPacing } from "@/lib/pacing";
 import { toLaoMsisdn } from "@/lib/phone";
 import { redirectIfSignedOut, requireBranch } from "@/lib/session";
 import { createAdminClient } from "@/lib/supabase/admin";
+import { waProblem } from "@/lib/wa-problem";
+import { readWa, saveWa } from "@/lib/wa-session";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -152,39 +154,29 @@ export type WaState = {
   error?: string;
 };
 
-async function saveWa(
-  branchId: number,
-  patch: { wa_session_id?: string | null; wa_status: string; wa_phone?: string | null; wa_name?: string | null },
-) {
-  await createAdminClient()
-    .from("branches")
-    .update({ ...patch, wa_updated_at: new Date().toISOString() })
-    .eq("id", branchId);
+/** The gateway's state for the page, with any problem put in words staff can act on. */
+function waStateError(e: unknown): WaState {
+  console.error("[whatsapp]", errorText(e));
+  return { status: "failed", error: waProblem(errorText(e)) ?? undefined };
 }
 
 export async function whatsappState(): Promise<WaState> {
   const { branch } = await requireBranch();
-  if (!branch.wa_session_id) return { status: "not_connected" };
 
   try {
-    const s = await openwa.getSession(branch.wa_session_id);
+    const s = await readWa(branch);
+    if (!s) return { status: "not_connected" };
     const qr =
       s.status === "qr_ready" ? (await openwa.getQr(s.id).catch(() => null))?.qrCode : undefined;
-
-    if (
-      s.status !== branch.wa_status ||
-      (s.phone ?? null) !== branch.wa_phone ||
-      (s.pushName ?? null) !== branch.wa_name
-    ) {
-      await saveWa(branch.id, { wa_status: s.status, wa_phone: s.phone, wa_name: s.pushName });
-    }
-    return { status: s.status, qr, phone: s.phone, name: s.pushName, error: s.lastError ?? undefined };
+    return {
+      status: s.status,
+      qr,
+      phone: s.phone,
+      name: s.pushName,
+      error: waProblem(s.lastError, s.restriction) ?? undefined,
+    };
   } catch (e) {
-    if (e instanceof OpenWAError && e.status === 404) {
-      await saveWa(branch.id, { wa_session_id: null, wa_status: "not_connected", wa_phone: null, wa_name: null });
-      return { status: "not_connected" };
-    }
-    return { status: "failed", error: errorText(e) };
+    return waStateError(e);
   }
 }
 
@@ -192,38 +184,64 @@ export async function connectWhatsApp(): Promise<WaState> {
   const { branch } = await requireBranch();
 
   try {
-    let id = branch.wa_session_id;
-    if (id) {
-      try {
-        await openwa.getSession(id);
-      } catch (e) {
-        if (!(e instanceof OpenWAError && e.status === 404)) throw e;
-        id = null;
-      }
-    }
+    let s = await readWa(branch);
 
-    if (!id) {
+    if (!s) {
       const name = branchSessionName(branch.id);
-      const existing = (await openwa.listSessions()).find((s) => s.name === name);
-      id = existing?.id ?? (await openwa.createSession(name)).id;
+      const existing = (await openwa.listSessions()).find((x) => x.name === name);
+      const { id } = existing ?? (await openwa.createSession(name));
       await saveWa(branch.id, { wa_session_id: id, wa_status: "created" });
+      s = await openwa.getSession(id);
     }
 
-    const s = await openwa.getSession(id);
-    if (["created", "disconnected", "failed"].includes(s.status)) {
-      await openwa.startSession(id);
+    if (["created", "disconnected", "failed", "action_required"].includes(s.status)) {
+      // A broken engine may still be loaded (stuck on a WhatsApp screen, or
+      // between reconnects), and OpenWA refuses to start a session that has one.
+      if (s.engineLoaded || s.status === "action_required") {
+        await openwa.stopSession(s.id).catch(() => undefined);
+      }
+      await openwa.startSession(s.id);
     }
   } catch (e) {
-    return { status: "failed", error: errorText(e) };
+    return waStateError(e);
   }
 
   return whatsappState();
 }
 
+/**
+ * Unlinks the number and lets the session accept a different one. OpenWA keeps
+ * a session bound to its last number and only a logout of a *running* session
+ * clears that, so a stopped one is started first.
+ */
+async function unlink(id: string) {
+  let s = await openwa.getSession(id);
+  const linked = s.status === "ready";
+  if (!s.engineLoaded) {
+    await openwa.startSession(id);
+    for (let i = 0; i < 15 && !["ready", "qr_ready", "failed"].includes(s.status); i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      s = await openwa.getSession(id);
+    }
+  }
+  try {
+    await openwa.logout(id);
+  } catch (e) {
+    // Nothing was linked, so there was no device to remove; the binding is cleared all the same.
+    const incomplete = e instanceof OpenWAError && e.code === "SESSION_LOGOUT_INCOMPLETE";
+    if (!incomplete || linked || s.status === "ready") throw e;
+  }
+}
+
 export async function logoutWhatsApp(): Promise<WaState> {
   const { branch } = await requireBranch();
   if (branch.wa_session_id) {
-    await openwa.logout(branch.wa_session_id).catch(() => undefined);
+    try {
+      await unlink(branch.wa_session_id);
+    } catch (e) {
+      // Still linked as far as we know: say so instead of showing "disconnected".
+      if (!(e instanceof OpenWAError && e.status === 404)) return waStateError(e);
+    }
     await saveWa(branch.id, { wa_status: "disconnected", wa_phone: null, wa_name: null });
   }
   revalidatePath("/", "layout");

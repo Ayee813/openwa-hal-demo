@@ -7,6 +7,7 @@ import { latestMessages } from "@/lib/notify";
 import { redirectIfSignedOut, requireBranch } from "@/lib/session";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { arrivalTemplate } from "@/lib/template";
+import { liveWaStatus } from "@/lib/wa-session";
 import type { BillFilter } from "../actions";
 import { BillsTable } from "./bills-table";
 
@@ -60,12 +61,13 @@ async function Bills({ searchParams }: Pick<PageProps<"/bills">, "searchParams">
   const db = createAdminClient();
   // HAL has no text search or "sent" flag: read the whole range and search it
   // here. Tabs and pages are then switched in the browser, with no reload.
-  const [loaded, template] = await Promise.all([
+  const [loaded, template, waStatus] = await Promise.all([
     loadBillsForPage(session, { branchId: session.branchId, ...filter }, 1000).catch((e: unknown) => {
       redirectIfSignedOut(e);
       return { error: (e as Error).message };
     }),
     arrivalTemplate(branch, db),
+    liveWaStatus(branch),
   ]);
   const error = "error" in loaded ? loaded.error : null;
   const bills: Bill[] = "bills" in loaded ? (q ? loaded.bills.filter((b) => matches(b, q)) : loaded.bills) : [];
@@ -94,7 +96,7 @@ async function Bills({ searchParams }: Pick<PageProps<"/bills">, "searchParams">
         tel: branch.tel,
         staff_phone: branch.staff_phone,
         pickup_days: branch.pickup_days,
-        wa_ready: branch.wa_status === "ready",
+        wa_ready: waStatus === "ready",
       }}
     />
   );

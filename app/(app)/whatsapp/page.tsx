@@ -3,6 +3,7 @@ import Link from "next/link";
 import { Suspense } from "react";
 import { card } from "@/components/ui";
 import { requireBranch } from "@/lib/session";
+import { liveWaStatus } from "@/lib/wa-session";
 import { WhatsAppPanel } from "./whatsapp-panel";
 
 export const metadata: Metadata = { title: "WhatsApp ຂອງສາຂາ" };
@@ -32,7 +33,7 @@ async function WhatsApp() {
         </Link>
       </section>
       <div className="max-w-3xl">
-        <WhatsAppPanel initialStatus={branch.wa_session_id ? branch.wa_status : "not_connected"} />
+        <WhatsAppPanel initialStatus={await liveWaStatus(branch)} />
       </div>
     </>
   );
